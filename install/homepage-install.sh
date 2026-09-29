@@ -63,7 +63,8 @@ Restart=always
 RestartSec=1
 User=root
 WorkingDirectory=/opt/homepage/
-ExecStart=pnpm start
+Environment=CI=true
+ExecStart=/opt/homepage/node_modules/.bin/next start
 
 [Install]
 WantedBy=multi-user.target
