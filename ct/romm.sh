@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-_CS_DEFAULT_URL="https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main"
 _cs_boot="${COMMUNITY_SCRIPTS_CORE_DIR:-$(dirname "${BASH_SOURCE[0]}")/../../core}/core/build.func"
 source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/main}/core/build.func")
 # Copyright (c) 2021-2026 community-scripts ORG
@@ -56,6 +55,13 @@ function update_script() {
     msg_ok "Migrated RQ services"
   fi
 
+  if ! grep -q '^save ' /etc/redis/redis.conf; then
+    msg_info "Reducing Redis snapshot frequency"
+    echo 'save 3600 1' >>/etc/redis/redis.conf
+    $STD redis-cli CONFIG SET save "3600 1"
+    msg_ok "Reduced Redis snapshot frequency"
+  fi
+
   if check_for_gh_release "romm" "rommapp/romm"; then
     msg_info "Stopping Services"
     systemctl stop romm-backend romm-worker romm-scan-worker romm-scheduler romm-watcher
@@ -103,7 +109,7 @@ function update_script() {
     if [[ -f /etc/angie/http.d/romm.conf ]]; then
       if ! grep -q "js_content decode.decodeBase64" /etc/angie/http.d/romm.conf; then
         msg_info "Adding missing /decode and /cache locations to Angie config"
-        dpkg -l angie-module-njs &>/dev/null || $STD apt-get install -y angie-module-njs
+        dpkg -l angie-module-njs &>/dev/null || $STD apt install -y angie-module-njs
         grep -q "ngx_http_js_module.so" /etc/angie/angie.conf || sed -i '1i load_module modules/ngx_http_js_module.so;' /etc/angie/angie.conf
         mkdir -p /etc/angie/js "${ROMM_BASE}/cache"
         cat <<'JSEOF' >/etc/angie/js/decode.js
@@ -212,6 +218,8 @@ EOF
 #!/usr/bin/env bash
 base="$(grep -m1 '^ROMM_BASE_PATH=' /opt/romm/.env 2>/dev/null | cut -d= -f2)"
 base="${base:-/var/lib/romm}"
+ln -sfn "${base}/resources" /opt/romm/frontend/dist/assets/romm/resources
+ln -sfn "${base}/assets" /opt/romm/frontend/dist/assets/romm/assets
 [[ -f /etc/angie/http.d/romm.conf ]] || exit 0
 sed -i -e "s|alias .*/library/;|alias ${base}/library/;|" \
   -e "s|alias .*/cache/;|alias ${base}/cache/;|" /etc/angie/http.d/romm.conf
