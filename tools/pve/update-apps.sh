@@ -273,20 +273,37 @@ function dry_run_container() {
 
 # The line of vzdump or pct restore output that says why it failed.
 function failure_reason() {
-  local reason
+  local reason tool q="'"
   reason=$(grep -m1 '^ERROR:' <<<"$1" | sed 's/^ERROR: //')
-  [[ -n "$reason" ]] || reason=$(grep -v '^[[:space:]]*$' <<<"$1" | tail -n1)
+  # A rejected option ends in the usage line, the option's error is above it.
+  [[ -n "$reason" ]] || reason=$(grep -v -e '^[[:space:]]*$' -e '\[OPTIONS\]$' <<<"$1" | tail -n1)
+  # vzdump quotes its whole tar pipeline there; what tar or zstd said is above it.
+  if [[ "$reason" == *" failed - command '"* ]]; then
+    tool=$(sed '/^ERROR:/q' <<<"$1" | grep -E '^INFO: (tar|zstd|gzip|lzop|rsync|proxmox-backup-client|lxc-usernsexec|Error)[: ]' | tail -n1 | sed 's/^INFO: //; s/[[:space:]]*$//')
+    reason="${reason%% - command ${q}*} (${reason##*failed: })${tool:+: $tool}"
+  fi
   printf '%s' "$reason"
 }
 
 function backup_container() {
   msg_info "Creating backup for container $1"
   local output
-  if output=$(vzdump $1 --compress zstd --storage $STORAGE_CHOICE -notes-template "{{guestname}} - community-scripts backup updater" 2>&1); then
+  if output=$(_cs_shield_hangup vzdump $1 --compress zstd --storage $STORAGE_CHOICE -notes-template "{{guestname}} - community-scripts backup updater" 2>&1); then
     msg_ok "Backup created"
   else
     log_write "Container $1: vzdump failed:"$'\n'"$output"
-    msg_error "Backup failed for container $1: $(failure_reason "$output")"
+    # Ctrl+C, or the task was stopped: the backup did not fail, it was cancelled.
+    if grep -q "interrupted by signal" <<<"$output"; then
+      msg_error "Backup of container $1 was interrupted (Ctrl+C or the task was stopped)"
+      exit 130
+    fi
+    local reason
+    reason=$(failure_reason "$output")
+    # zstd writes the archive itself, so its "No space left" is the backup storage.
+    if [[ "$reason" == *"zstd:"*"No space left on device"* ]]; then
+      reason+=" - storage '$STORAGE_CHOICE' has $(pvesm status --storage "$STORAGE_CHOICE" 2>/dev/null | awk 'NR==2 {printf "%.1f", $6 / 1048576}') GiB free"
+    fi
+    msg_error "Backup failed for container $1: $reason"
     exit 235
   fi
 }
@@ -603,6 +620,7 @@ for container in $CHOICE; do
   fi
 
   #4) Update service, using the update command
+  pct exec "$container" -- touch /tmp/.cs-update-start 2>/dev/null || true
   # Prepend a no-op 'clear' wrapper to PATH so update scripts calling clear
   # don't fail without a TTY — works for all shells incl. ash (no export -f)
   SETUP_CMD="mkdir -p /tmp/.nc; printf '#!/bin/sh\n:\n' > /tmp/.nc/clear; chmod +x /tmp/.nc/clear; export PATH=/tmp/.nc:\$PATH; export TERM=dumb; "
@@ -614,6 +632,12 @@ for container in $CHOICE; do
   opensuse) pct exec "$container" -- bash -c "${SETUP_CMD}${UPDATE_CMD}" ;;
   esac
   exit_code=$?
+  # The engine in the container leaves what failed in an .errinfo file; without it
+  # the report says only "exit code: 1".
+  update_detail=""
+  if [ $exit_code -ne 0 ]; then
+    update_detail=$(pct exec "$container" -- sh -c 'f=$(find /root /tmp -maxdepth 1 -name "*.errinfo" -newer /tmp/.cs-update-start 2>/dev/null | head -n1); [ -n "$f" ] || exit 0; m=$(sed -n "s/^MESSAGE=//p" "$f" | head -n1); [ -n "$m" ] || m=$(sed -n "s/^COMMAND=//p" "$f" | head -n1); printf "%s" "$m" | head -c 200' 2>/dev/null || true)
+  fi
 
   #5) if build resources are different than run resources, then:
   if [ "$UPDATE_BUILD_RESOURCES" -eq "1" ]; then
@@ -648,10 +672,21 @@ for container in $CHOICE; do
     log_result "$container" "$service" "SKIPPED" "Storage critically low on /boot (>80%)"
     log_write "Container $container ($service): SKIPPED — storage critically low on /boot"
   elif [ "$BACKUP_CHOICE" == "yes" ]; then
-    msg_error "Update failed for container $container ($service, exit code: $exit_code) — attempting restore"
+    msg_error "Update failed for container $container ($service, exit code: $exit_code)${update_detail:+: $update_detail} — attempting restore"
     log_write "Container $container ($service): FAILED (exit $exit_code) — attempting restore"
     msg_info "Restoring LXC $container from backup ($STORAGE_CHOICE)"
-    pct stop $container
+    wait
+    pct stop $container &>/dev/null || true
+    for _ in {1..30}; do
+      [[ "$(pct status $container 2>/dev/null)" == "status: stopped" ]] && break
+      sleep 1
+    done
+    if [[ "$(pct status $container 2>/dev/null)" != "status: stopped" ]]; then
+      msg_error "Container $container did not stop, so it cannot be restored"
+      log_result "$container" "$service" "FAILED" "Update failed (exit $exit_code) — container did not stop for the restore"
+      log_write "Container $container ($service): FAILED — container did not stop for the restore"
+      exit 235
+    fi
     LXC_STORAGE=$(pct config $container | awk -F '[:,]' '/rootfs/ {print $2}')
     BACKUP_ENTRY=$(pvesm list "$STORAGE_CHOICE" 2>/dev/null | awk -v ctid="$container" '$1 ~ "vzdump-lxc-"ctid"-" || $1 ~ "/ct/"ctid"/" {print $1}' | sort -r | head -n1)
     if [ -z "$BACKUP_ENTRY" ]; then
@@ -675,8 +710,8 @@ for container in $CHOICE; do
       exit 235
     fi
   else
-    msg_error "Update failed for container $container ($service, exit code: $exit_code)"
-    log_result "$container" "$service" "FAILED" "Exit code $exit_code"
+    msg_error "Update failed for container $container ($service, exit code: $exit_code)${update_detail:+: $update_detail}"
+    log_result "$container" "$service" "FAILED" "Exit code $exit_code${update_detail:+: $update_detail}"
     log_write "Container $container ($service): FAILED (exit $exit_code)"
     if [[ "$var_continue_on_error" == "yes" ]]; then
       echo -e "${YW}[WARN]${CL} Continuing to next container (var_continue_on_error=yes)"
